@@ -324,8 +324,6 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   step's dispatch order (`step_sequence.js`) with `engine.js`, so the unit tests check those.
   But it builds contact pairs once per substep, where `engine.js` rebuilds them every 4
   iterations, and it uses a different Planar-DAT safe radius, so no scene runs its settings.
-- **`engine.ts`**, a typed mirror of `engine.js`. It shares the same two modules, but nothing
-  runs it or type-checks it on CI.
 - **CUDA on CI, and on NVIDIA GPUs other than the T4.** CUDA runs on Colab by hand
   (`run_cuda_colab.sh`), and its limits were measured on a Tesla T4 (sm_75) only. The batched
   RL engine (`tiny_nedo_batched_cuda.cu`) is not covered: it is a cloth-folding environment
