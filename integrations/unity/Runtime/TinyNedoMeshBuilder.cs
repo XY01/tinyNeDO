@@ -19,6 +19,12 @@ namespace TinyNedo
         public float[] ClusterInvSize;    // [C]
         public uint[] CoarseRowPtr;       // [C + 1]
         public uint[] CoarseNeighbors;    // [c_nnz]
+        // v3 super level: clusters of clusters
+        public uint[] SuperId;            // [C]
+        public float[] SuperInvSize;      // [S]
+        public uint[] SuperRowPtr;        // [S + 1]
+        public uint[] SuperNeighbors;     // [s_nnz]
+        public int NumSupers => SuperInvSize != null ? SuperInvSize.Length : 0;
     }
 
     /// <summary>
@@ -141,63 +147,11 @@ namespace TinyNedo
             }
             csrRow[N] = (uint)csrNbr.Count;
 
-            // Topology-agnostic BFS coarse clustering (~16 verts/cluster)
-            var clusterId = new uint[N];
-            for (int i = 0; i < N; i++) clusterId[i] = uint.MaxValue;
-            var clusterSizes = new List<int>();
-            var q = new Queue<int>();
-
-            for (int seed = 0; seed < N; seed++)
-            {
-                if (clusterId[seed] != uint.MaxValue) continue;
-                uint cid = (uint)clusterSizes.Count;
-                clusterId[seed] = cid;
-                q.Clear(); q.Enqueue(seed);
-                int sz = 1;
-                while (q.Count > 0 && sz < targetClusterSize)
-                {
-                    int u = q.Dequeue();
-                    for (uint k = csrRow[u]; k < csrRow[u + 1] && sz < targetClusterSize; k++)
-                    {
-                        int nb = (int)csrNbr[(int)k];
-                        if (clusterId[nb] == uint.MaxValue)
-                        {
-                            clusterId[nb] = cid;
-                            q.Enqueue(nb);
-                            sz++;
-                        }
-                    }
-                }
-                clusterSizes.Add(sz);
-            }
-
-            int C = clusterSizes.Count;
-            var clusterInv = new float[C];
-            var cAdj = new HashSet<int>[C];
-            for (int c = 0; c < C; c++)
-            {
-                clusterInv[c] = 1f / Mathf.Max(clusterSizes[c], 1);
-                cAdj[c] = new HashSet<int> { c };
-            }
-            for (int u = 0; u < N; u++)
-            {
-                int cu = (int)clusterId[u];
-                for (uint k = csrRow[u]; k < csrRow[u + 1]; k++)
-                {
-                    int cv = (int)clusterId[csrNbr[(int)k]];
-                    cAdj[cu].Add(cv); cAdj[cv].Add(cu);
-                }
-            }
-            var coarseRow = new uint[C + 1];
-            var coarseNbr = new List<uint>();
-            for (int c = 0; c < C; c++)
-            {
-                coarseRow[c] = (uint)coarseNbr.Count;
-                var sorted = new List<int>(cAdj[c]);
-                sorted.Sort();
-                foreach (int nb in sorted) coarseNbr.Add((uint)nb);
-            }
-            coarseRow[C] = (uint)coarseNbr.Count;
+            // Topology-agnostic BFS coarse clustering (~16 verts/cluster), then once more for the v3 super level
+            BuildCoarseGraph(N, csrRow, csrNbr.ToArray(), targetClusterSize,
+                out var clusterId, out var clusterInv, out var coarseRow, out var coarseNbr);
+            BuildCoarseGraph(clusterInv.Length, coarseRow, coarseNbr, targetClusterSize,
+                out var superId, out var superInv, out var superRow, out var superNbr);
 
             return new MeshTopologyData
             {
@@ -213,8 +167,68 @@ namespace TinyNedo
                 ClusterId = clusterId,
                 ClusterInvSize = clusterInv,
                 CoarseRowPtr = coarseRow,
-                CoarseNeighbors = coarseNbr.ToArray(),
+                CoarseNeighbors = coarseNbr,
+                SuperId = superId,
+                SuperInvSize = superInv,
+                SuperRowPtr = superRow,
+                SuperNeighbors = superNbr,
             };
+        }
+
+        /// <summary>
+        /// One BFS coarsening level: groups of up to <paramref name="targetSize"/> nodes, the cluster graph in CSR
+        /// (each cluster lists itself plus its neighbours, sorted). Same algorithm as mesh.js buildCoarseGraph.
+        /// </summary>
+        public static void BuildCoarseGraph(int numNodes, uint[] rowPtr, uint[] neighbors, int targetSize,
+            out uint[] clusterId, out float[] clusterInvSize, out uint[] coarseRowPtr, out uint[] coarseNeighbors)
+        {
+            clusterId = new uint[numNodes];
+            for (int i = 0; i < numNodes; i++) clusterId[i] = uint.MaxValue;
+            var sizes = new List<int>();
+            var q = new Queue<int>();
+            for (int seed = 0; seed < numNodes; seed++)
+            {
+                if (clusterId[seed] != uint.MaxValue) continue;
+                uint cid = (uint)sizes.Count;
+                clusterId[seed] = cid;
+                q.Clear(); q.Enqueue(seed);
+                int sz = 1;
+                while (q.Count > 0 && sz < targetSize)
+                {
+                    int u = q.Dequeue();
+                    for (uint k = rowPtr[u]; k < rowPtr[u + 1] && sz < targetSize; k++)
+                    {
+                        int nb = (int)neighbors[(int)k];
+                        if (clusterId[nb] == uint.MaxValue) { clusterId[nb] = cid; q.Enqueue(nb); sz++; }
+                    }
+                }
+                sizes.Add(sz);
+            }
+
+            int C = sizes.Count;
+            clusterInvSize = new float[C];
+            var cAdj = new HashSet<int>[C];
+            for (int c = 0; c < C; c++) { clusterInvSize[c] = 1f / Mathf.Max(sizes[c], 1); cAdj[c] = new HashSet<int> { c }; }
+            for (int u = 0; u < numNodes; u++)
+            {
+                int cu = (int)clusterId[u];
+                for (uint k = rowPtr[u]; k < rowPtr[u + 1]; k++)
+                {
+                    int cv = (int)clusterId[neighbors[(int)k]];
+                    cAdj[cu].Add(cv); cAdj[cv].Add(cu);
+                }
+            }
+            coarseRowPtr = new uint[C + 1];
+            var nbr = new List<uint>();
+            for (int c = 0; c < C; c++)
+            {
+                coarseRowPtr[c] = (uint)nbr.Count;
+                var sorted = new List<int>(cAdj[c]);
+                sorted.Sort();
+                foreach (int nb in sorted) nbr.Add((uint)nb);
+            }
+            coarseRowPtr[C] = (uint)nbr.Count;
+            coarseNeighbors = nbr.ToArray();
         }
     }
 }

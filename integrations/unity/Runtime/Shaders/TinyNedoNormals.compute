@@ -1,0 +1,47 @@
+// Vertex normals for the cloth positions: one clear, one per-face accumulate (fixed-point atomics, unit face
+// normals so every incident face weighs the same), one normalize. Writes _TinyNedoNormals (xyz, w = 0).
+#pragma kernel NormalsClear
+#pragma kernel NormalsAccumulate
+#pragma kernel NormalsNormalize
+
+#define NSCALE 1048576.0
+
+uint _NumVerts, _NumFaces;
+StructuredBuffer<float4> _PosCurr;
+StructuredBuffer<uint4> _Faces;
+RWStructuredBuffer<int> _NormAcc;       // 4 ints per vertex (xyz used)
+RWStructuredBuffer<float4> _Normals;
+
+[numthreads(64, 1, 1)]
+void NormalsClear(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= _NumVerts) return;
+    _NormAcc[i * 4u] = 0; _NormAcc[i * 4u + 1u] = 0; _NormAcc[i * 4u + 2u] = 0;
+}
+
+[numthreads(64, 1, 1)]
+void NormalsAccumulate(uint3 gid : SV_DispatchThreadID) {
+    uint f = gid.x;
+    if (f >= _NumFaces) return;
+    uint4 t = _Faces[f];
+    float3 p0 = _PosCurr[t.x].xyz, p1 = _PosCurr[t.y].xyz, p2 = _PosCurr[t.z].xyz;
+    float3 n = cross(p1 - p0, p2 - p0);
+    float l = length(n);
+    if (l < 1e-20) return;
+    int3 q = (int3)round(n / l * NSCALE);
+    uint3 v = t.xyz;
+    for (uint k = 0u; k < 3u; ++k) {
+        InterlockedAdd(_NormAcc[v[k] * 4u], q.x);
+        InterlockedAdd(_NormAcc[v[k] * 4u + 1u], q.y);
+        InterlockedAdd(_NormAcc[v[k] * 4u + 2u], q.z);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void NormalsNormalize(uint3 gid : SV_DispatchThreadID) {
+    uint i = gid.x;
+    if (i >= _NumVerts) return;
+    float3 n = float3(_NormAcc[i * 4u], _NormAcc[i * 4u + 1u], _NormAcc[i * 4u + 2u]) / NSCALE;
+    float l = length(n);
+    _Normals[i] = float4(l > 1e-6 ? n / l : float3(0, 1, 0), 0);
+}

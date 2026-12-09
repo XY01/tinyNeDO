@@ -1,311 +1,189 @@
 using System;
-using System.Collections.Generic;
 using UnityEngine;
 
 namespace TinyNedo
 {
     /// <summary>
-    /// Drop-in Unity MonoBehaviour for 60+ FPS Tiny-NeDO v2 neural cloth.
-    /// Zero CPU-GPU readback: exposes `_TinyNedoPositions` & `_TinyNedoNormals`
-    /// GraphicsBuffers directly to ShaderGraph/URP/HDRP via MaterialPropertyBlock.
+    /// Thin MonoBehaviour over <see cref="TinyNedoSolver"/>. It gathers collider and pin data from the scene, hands
+    /// them to the solver, and binds the solver's GPU buffers to the renderer as <c>_TinyNedoPositions</c> and
+    /// <c>_TinyNedoNormals</c> (both WORLD space, see TinyNedo.hlsl). It has no Update: call <see cref="Step"/> from
+    /// your own clock, or tick <see cref="stepInFixedUpdate"/> for the simple case.
+    /// Setup is explicit: <see cref="Initialize"/> / <see cref="Rebuild"/> (also run from Start unless you untick
+    /// <see cref="initializeOnStart"/>). Rebuild after changing the mesh, transform, pins, collider list or weights.
     /// </summary>
     [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer))]
     public class TinyNedoCloth : MonoBehaviour
     {
         [Header("Assets")]
-        public TextAsset weightsF16Bin; // weights/tiny_nedo_v2_w32.f16.bin (22,544 bytes)
-        public ComputeShader nedoShader;
-        public ComputeShader physicsShader;
+        public TextAsset weightsF16Bin;        // tiny_nedo_v2_w32.f16.bin (22,544 B) or tiny_nedo_v3_w32.f16.bin (26,768 B)
+        public ComputeShader nedoShader;       // TinyNedoV2.compute
+        public ComputeShader physicsShader;    // TinyNedoPhysics.compute
+        public ComputeShader normalsShader;    // TinyNedoNormals.compute
+        public ComputeShader superShader;      // TinyNedoV3Super.compute (only used with v3 weights)
+        [Tooltip("Run the v3 super-cluster level when v3 weights and the super shader are assigned.")]
+        public bool useSuperLevel = true;
+
+        [Header("Setup")]
+        public bool initializeOnStart = true;
+        [Tooltip("Local: mesh vertices are local to this transform (baked at Initialize). World: already world space.")]
+        public TinyNedoSpace meshSpace = TinyNedoSpace.Local;
+        [Tooltip("Render bounds are the rest-pose world AABB grown by this fraction of its largest side, because the solver moves vertices on the GPU.")]
+        [Min(0f)] public float boundsPadding = 1f;
+
+        [Header("Time")]
+        [Tooltip("Call Step(dt) from Time.fixedDeltaTime. Leave off to drive Step(dt) from your own clock.")]
+        public bool stepInFixedUpdate;
 
         [Header("Solver")]
-        [Range(1, 4)] public int substeps = 2;
-        [Range(4, 20)] public int iterations = 8;
-        public float gravity = 9.81f;
-        public float damping = 0.35f;
-        public float stretchMu = 30f;
-        public float areaBulkKa = 30f;
+        public TinyNedoSettings settings = TinyNedoSettings.Default;
 
-        [Header("Anisotropy & Wind")]
-        [Range(0.2f, 5f)] public float warpScale = 1f;
-        [Range(0.2f, 5f)] public float weftScale = 1f;
-        public Vector3 windVelocity = new Vector3(1.5f, 0f, -3.5f);
-        public float windDrag = 0.24f;
-        public float windLift = 0.12f;
-        public float floorY = 0f;
-
-        [Header("Dynamic Character Colliders & Bone Pins")]
+        [Header("Colliders and pins")]
         public CapsuleCollider[] capsuleColliders = Array.Empty<CapsuleCollider>();
         public Transform pinParentBone;
 
-        private GraphicsBuffer _weightsBuf, _posCurrBuf, _velCurrBuf, _inertialBuf, _candidateBuf;
-        private GraphicsBuffer _predDispBuf, _gradBuf, _rawGradBuf, _lastGradBuf, _lastUpdateBuf;
-        private GraphicsBuffer _logScaleBuf, _updateOutBuf, _reduceStatsBuf, _h0Buf, _vBuf, _dirBuf;
-        private GraphicsBuffer _poolAccBuf, _coarseAccBuf, _coarseHBuf, _coarseOutBuf;
-        private GraphicsBuffer _facesBuf, _dmBuf, _areaBuf, _hingesBuf, _hingeWBuf;
-        private GraphicsBuffer _csrRowBuf, _csrNbrBuf, _clusterIdBuf, _clusterInvBuf, _coarseRowBuf, _coarseNbrBuf;
-        private GraphicsBuffer _capsulesBuf, _pinTargetsBuf;
+        TinyNedoSolver _solver;
+        MeshRenderer _renderer;
+        MaterialPropertyBlock _mpb;
+        TinyNedoCapsule[] _capsules;
+        Vector3[] _prevMid;
+        int[] _pinIdx;
+        Vector3[] _pinLocal;
+        Vector4[] _pinTargets;
+        bool _pinsEnabled;
 
-        private int _numVerts, _numFaces, _numHinges, _numClusters, _reduceParts;
-        private Vector3[] _prevCapsuleMid;
-        private Vector4[] _capsuleUpload = new Vector4[32 * 3];
-        private List<(int idx, Vector3 localOffset)> _pinOffsets = new List<(int, Vector3)>();
-        private Vector4[] _pinTargetsUpload;
-        private MaterialPropertyBlock _mpb;
-        private MeshRenderer _renderer;
+        static readonly int IdPositions = Shader.PropertyToID("_TinyNedoPositions");
+        static readonly int IdNormals = Shader.PropertyToID("_TinyNedoNormals");
 
-        private int _kPrepare, _kVertGrad, _kElastic, _kDatApplyPred, _kDatApply, _kFinish;
-        private int _kReduce, _kEncode, _kRestrict, _kCoarse1, _kCoarse2, _kProlong, _kUpdate, _kNedoFinish;
+        public bool IsInitialized => _solver != null;
+        public TinyNedoSolver Solver => _solver;
+        public GraphicsBuffer Positions => _solver?.Positions;
+        public GraphicsBuffer Normals => _solver?.Normals;
 
         void Start()
         {
-            _renderer = GetComponent<MeshRenderer>();
-            _mpb = new MaterialPropertyBlock();
-            var mesh = GetComponent<MeshFilter>().sharedMesh;
-            var topo = TinyNedoMeshBuilder.BuildFromUnityMesh(mesh, transform);
-
-            _numVerts = topo.Positions.Length;
-            _numFaces = topo.FaceArea.Length;
-            _numHinges = topo.HingeWeights.Length;
-            _numClusters = topo.ClusterInvSize.Length;
-            _reduceParts = (_numVerts + 63) / 64;
-
-            // Load 22.5 KB packed FP16 weights as 5,636 uint32 pairs (universal DX12/Metal/Vulkan)
-            byte[] rawW = weightsF16Bin.bytes;
-            uint[] packedW = new uint[rawW.Length / 4];
-            Buffer.BlockCopy(rawW, 0, packedW, 0, rawW.Length);
-
-            _weightsBuf = MakeBuf(packedW, 4);
-            _posCurrBuf = MakeBuf(topo.Positions, 16);
-            var velInit = new Vector4[_numVerts];
-            for (int i = 0; i < _numVerts; i++) velInit[i] = new Vector4(0, 0, 0, topo.Pinned[i]);
-            _velCurrBuf = MakeBuf(velInit, 16);
-            _inertialBuf = MakeBuf(topo.Positions, 16);
-            _candidateBuf = MakeBuf(topo.Positions, 16);
-            _predDispBuf = MakeEmptyBuf(_numVerts, 16);
-            _gradBuf = MakeEmptyBuf(_numVerts * 4, 4);
-            _rawGradBuf = MakeEmptyBuf(_numVerts, 16);
-            _lastGradBuf = MakeEmptyBuf(_numVerts, 16);
-            _lastUpdateBuf = MakeEmptyBuf(_numVerts, 16);
-            float initLs = Mathf.Log(1e-4f);
-            _logScaleBuf = MakeBuf(new[] { new Vector4(initLs, initLs, initLs, 0), new Vector4(initLs, initLs, initLs, 0) }, 16);
-            _updateOutBuf = MakeEmptyBuf(_numVerts, 16);
-
-            _reduceStatsBuf = MakeEmptyBuf(_reduceParts, 16);
-            _h0Buf = MakeEmptyBuf(_numVerts * 32, 4);
-            _vBuf = MakeEmptyBuf(_numVerts * 32, 4);
-            _dirBuf = MakeEmptyBuf(_numVerts, 16);
-            _poolAccBuf = MakeEmptyBuf(32, 4);
-            _coarseAccBuf = MakeEmptyBuf(_numClusters * 32, 4);
-            _coarseHBuf = MakeEmptyBuf(_numClusters * 32, 4);
-            _coarseOutBuf = MakeEmptyBuf(_numClusters * 32, 4);
-
-            _facesBuf = MakeBuf(topo.Faces, 16);
-            _dmBuf = MakeBuf(topo.FaceDmInv, 16);
-            _areaBuf = MakeBuf(topo.FaceArea, 4);
-            _hingesBuf = MakeBuf(topo.Hinges.Length > 0 ? topo.Hinges : new uint[4], 16);
-            _hingeWBuf = MakeBuf(topo.HingeWeights.Length > 0 ? topo.HingeWeights : new float[1], 4);
-            _csrRowBuf = MakeBuf(topo.CsrRowPtr, 4);
-            _csrNbrBuf = MakeBuf(topo.CsrNeighbors, 4);
-            _clusterIdBuf = MakeBuf(topo.ClusterId, 4);
-            _clusterInvBuf = MakeBuf(topo.ClusterInvSize, 4);
-            _coarseRowBuf = MakeBuf(topo.CoarseRowPtr, 4);
-            _coarseNbrBuf = MakeBuf(topo.CoarseNeighbors, 4);
-            _capsulesBuf = MakeEmptyBuf(32 * 3, 16);
-            _pinTargetsBuf = MakeEmptyBuf(_numVerts, 16);
-            _pinTargetsUpload = new Vector4[_numVerts];
-
-            if (pinParentBone != null)
-            {
-                for (int i = 0; i < _numVerts; i++)
-                {
-                    if (topo.Pinned[i] > 0.5f)
-                    {
-                        Vector3 wp = new Vector3(topo.Positions[i].x, topo.Positions[i].y, topo.Positions[i].z);
-                        _pinOffsets.Add((i, pinParentBone.InverseTransformPoint(wp)));
-                    }
-                }
-            }
-            _prevCapsuleMid = new Vector3[Mathf.Min(capsuleColliders.Length, 32)];
-
-            _kPrepare = physicsShader.FindKernel("PrepareStep");
-            _kVertGrad = physicsShader.FindKernel("VertexGradSDF");
-            _kElastic = physicsShader.FindKernel("ClothElasticGrad");
-            _kDatApplyPred = physicsShader.FindKernel("DatApplyPred");
-            _kDatApply = physicsShader.FindKernel("DatApplyAndAccept");
-            _kFinish = physicsShader.FindKernel("FinishStep");
-
-            _kReduce = nedoShader.FindKernel("NedoReduce");
-            _kEncode = nedoShader.FindKernel("NedoEncode");
-            _kRestrict = nedoShader.FindKernel("NedoRestrict");
-            _kCoarse1 = nedoShader.FindKernel("NedoCoarse1");
-            _kCoarse2 = nedoShader.FindKernel("NedoCoarse2");
-            _kProlong = nedoShader.FindKernel("NedoProlong");
-            _kUpdate = nedoShader.FindKernel("NedoUpdate");
-            _kNedoFinish = nedoShader.FindKernel("NedoFinish");
-
-            // Bind zero-copy vertex position buffer directly to material for URP/HDRP/ShaderGraph
-            _mpb.SetBuffer("_TinyNedoPositions", _posCurrBuf);
-            _renderer.SetPropertyBlock(_mpb);
+            if (initializeOnStart && _solver == null) Initialize();
         }
 
         void FixedUpdate()
         {
-            float frameDt = Time.fixedDeltaTime;
-            float dt = frameDt / Mathf.Max(substeps, 1);
+            if (stepInFixedUpdate && _solver != null) Step(Time.fixedDeltaTime);
+        }
 
-            // Sync up to 32 Unity CapsuleColliders
-            int nCaps = Mathf.Min(capsuleColliders.Length, 32);
-            for (int c = 0; c < nCaps; c++)
+        void OnDestroy() => Dispose();
+
+        /// <summary>Build the solver from the current mesh, transform, pins, colliders and weights.</summary>
+        public void Initialize()
+        {
+            Dispose();
+            _renderer = GetComponent<MeshRenderer>();
+            var mesh = GetComponent<MeshFilter>().sharedMesh;
+            var topo = TinyNedoMeshBuilder.BuildFromUnityMesh(mesh, meshSpace == TinyNedoSpace.Local ? transform : null);
+            var shaders = new TinyNedoShaders { Nedo = nedoShader, Physics = physicsShader, Normals = normalsShader, Super = superShader };
+            _solver = new TinyNedoSolver(shaders, weightsF16Bin.bytes, topo, useSuperLevel);
+            int n = topo.Positions.Length;
+
+            // Pins that follow a bone: remember each pinned vertex in the bone's local space.
+            _pinsEnabled = false;
+            if (pinParentBone != null)
+            {
+                int count = 0;
+                for (int i = 0; i < n; i++) if (topo.Pinned[i] > 0.5f) count++;
+                _pinIdx = new int[count]; _pinLocal = new Vector3[count]; _pinTargets = new Vector4[n];
+                int k = 0;
+                for (int i = 0; i < n; i++)
+                    if (topo.Pinned[i] > 0.5f)
+                    {
+                        _pinIdx[k] = i;
+                        _pinLocal[k++] = pinParentBone.InverseTransformPoint(topo.Positions[i]);
+                    }
+                _pinsEnabled = count > 0;
+            }
+
+            int nc = Mathf.Min(capsuleColliders.Length, TinyNedoSolver.MaxCapsules);
+            _capsules = new TinyNedoCapsule[nc];
+            _prevMid = new Vector3[nc];
+            for (int c = 0; c < nc; c++) if (capsuleColliders[c] != null) _prevMid[c] = CapsuleCenter(capsuleColliders[c]);
+
+            SetBounds(topo);
+            _mpb ??= new MaterialPropertyBlock();
+            _mpb.SetBuffer(IdPositions, _solver.Positions);
+            _mpb.SetBuffer(IdNormals, _solver.Normals);
+            _renderer.SetPropertyBlock(_mpb);
+        }
+
+        /// <summary>Tear down and build again (new topology, pins, colliders, weights or transform).</summary>
+        public void Rebuild() => Initialize();
+
+        /// <summary>Advance the cloth by <paramref name="dt"/> seconds. Allocation-free; call from your own clock.</summary>
+        public void Step(float dt)
+        {
+            if (_solver == null || dt <= 0f) return;
+            float invDt = 1f / Mathf.Max(dt, 1e-4f);
+            int n = 0;
+            for (int c = 0; c < _capsules.Length; c++)
             {
                 var col = capsuleColliders[c];
-                Vector3 center = col.transform.TransformPoint(col.center);
-                Vector3 axis = col.direction == 0 ? col.transform.right : (col.direction == 1 ? col.transform.up : col.transform.forward);
-                float halfLen = Mathf.Max(col.height * 0.5f - col.radius, 0f);
-                Vector3 a = center - axis * halfLen;
-                Vector3 b = center + axis * halfLen;
-                Vector3 vel = (center - _prevCapsuleMid[c]) / Mathf.Max(frameDt, 1e-4f);
-                _prevCapsuleMid[c] = center;
-                _capsuleUpload[c * 3 + 0] = new Vector4(a.x, a.y, a.z, col.radius);
-                _capsuleUpload[c * 3 + 1] = new Vector4(b.x, b.y, b.z, 0f);
-                _capsuleUpload[c * 3 + 2] = new Vector4(vel.x, vel.y, vel.z, 0f);
-            }
-            if (nCaps > 0) _capsulesBuf.SetData(_capsuleUpload, 0, 0, nCaps * 3);
-
-            // Sync moving bone pins
-            bool usePins = pinParentBone != null && _pinOffsets.Count > 0;
-            if (usePins)
-            {
-                Array.Clear(_pinTargetsUpload, 0, _numVerts);
-                foreach (var (idx, localOff) in _pinOffsets)
+                if (col == null) continue;
+                Vector3 center = CapsuleCenter(col);
+                Transform t = col.transform;
+                Vector3 axis = col.direction == 0 ? t.right : (col.direction == 1 ? t.up : t.forward);
+                Vector3 ls = t.lossyScale;
+                float scaleR = col.direction == 0 ? Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))
+                             : col.direction == 1 ? Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.z)) : Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y));
+                float scaleH = col.direction == 0 ? Mathf.Abs(ls.x) : (col.direction == 1 ? Mathf.Abs(ls.y) : Mathf.Abs(ls.z));
+                float radius = col.radius * scaleR;
+                float halfLen = Mathf.Max(col.height * scaleH * 0.5f - radius, 0f);
+                _capsules[n] = new TinyNedoCapsule
                 {
-                    Vector3 wp = pinParentBone.TransformPoint(localOff);
-                    _pinTargetsUpload[idx] = new Vector4(wp.x, wp.y, wp.z, 1f);
-                }
-                _pinTargetsBuf.SetData(_pinTargetsUpload);
+                    A = center - axis * halfLen, B = center + axis * halfLen, Radius = radius,
+                    Velocity = (center - _prevMid[c]) * invDt
+                };
+                _prevMid[c] = center;
+                n++;
             }
+            _solver.SetCapsules(_capsules, n);
 
-            float bulk = stretchMu + areaBulkKa;
-            float slope = (bulk * (1e-10f - 1f) - stretchMu) / 2e-10f;
-            physicsShader.SetInt("_NumVerts", _numVerts);
-            physicsShader.SetInt("_NumFaces", _numFaces);
-            physicsShader.SetInt("_NumHinges", _numHinges);
-            physicsShader.SetInt("_NumCapsules", nCaps);
-            physicsShader.SetInt("_UsePinTargets", usePins ? 1 : 0);
-            physicsShader.SetFloat("_Dt", dt);
-            physicsShader.SetFloat("_Gravity", gravity);
-            physicsShader.SetFloat("_Damping", damping);
-            physicsShader.SetFloat("_Mu", stretchMu);
-            physicsShader.SetFloat("_Bulk", bulk);
-            physicsShader.SetFloat("_StretchSlope", slope);
-            physicsShader.SetFloat("_FloorY", floorY);
-            physicsShader.SetVector("_WindVec", new Vector4(windVelocity.x, windVelocity.y, windVelocity.z, windDrag));
-            physicsShader.SetVector("_AnisoParams", new Vector4(warpScale, weftScale, windLift, floorY));
-
-            nedoShader.SetInt("_NumVerts", _numVerts);
-            nedoShader.SetInt("_NumReduceParts", _reduceParts);
-            nedoShader.SetInt("_NumClusters", _numClusters);
-
-            int wgV = (_numVerts + 63) / 64;
-            int wgC = (_numClusters + 63) / 64;
-            int wgEl = (Mathf.Max(_numFaces, _numHinges) + 63) / 64;
-
-            BindAllBuffers();
-            for (int s = 0; s < substeps; s++)
+            if (_pinsEnabled)
             {
-                physicsShader.Dispatch(_kPrepare, wgV, 1, 1);
-                physicsShader.Dispatch(_kDatApplyPred, wgV, 1, 1);
-                for (int it = 0; it < iterations; it++)
+                bool dirty = false;
+                for (int k = 0; k < _pinIdx.Length; k++)
                 {
-                    physicsShader.Dispatch(_kVertGrad, wgV, 1, 1);
-                    physicsShader.Dispatch(_kElastic, wgEl, 1, 1);
-
-                    nedoShader.Dispatch(_kReduce, wgV, 1, 1);
-                    nedoShader.Dispatch(_kEncode, wgV, 1, 1);
-                    nedoShader.Dispatch(_kRestrict, wgV, 1, 1);
-                    nedoShader.Dispatch(_kCoarse1, wgC, 1, 1);
-                    nedoShader.Dispatch(_kCoarse2, wgC, 1, 1);
-                    nedoShader.Dispatch(_kProlong, wgV, 1, 1);
-                    nedoShader.Dispatch(_kUpdate, wgV, 1, 1);
-                    nedoShader.Dispatch(_kNedoFinish, wgV, 1, 1);
-
-                    physicsShader.Dispatch(_kDatApply, wgV, 1, 1);
+                    Vector3 wp = pinParentBone.TransformPoint(_pinLocal[k]);
+                    var v = new Vector4(wp.x, wp.y, wp.z, 1f);
+                    if (_pinTargets[_pinIdx[k]] != v) { _pinTargets[_pinIdx[k]] = v; dirty = true; }
                 }
-                physicsShader.Dispatch(_kFinish, wgV, 1, 1);
+                if (dirty) _solver.SetPinTargets(_pinTargets, true);
             }
+            _solver.Step(dt, settings);
         }
 
-        private void BindAllBuffers()
+        /// <summary>Release the GPU buffers. Safe to call twice; <see cref="Initialize"/> builds again.</summary>
+        public void Dispose()
         {
-            int[] pKernels = { _kPrepare, _kVertGrad, _kElastic, _kDatApplyPred, _kDatApply, _kFinish };
-            foreach (int k in pKernels)
+            _solver?.Dispose();
+            _solver = null;
+            if (_renderer != null) _renderer.SetPropertyBlock(null);
+        }
+
+        static Vector3 CapsuleCenter(CapsuleCollider c) => c.transform.TransformPoint(c.center);
+
+        // The shader writes world-space vertices, so the mesh bounds the renderer culls with must cover where the
+        // cloth can go. Grow the rest-pose world AABB, then express it in this transform's local space.
+        void SetBounds(in MeshTopologyData topo)
+        {
+            Vector3 mn = Vector3.one * float.MaxValue, mx = -mn;
+            for (int i = 0; i < topo.Positions.Length; i++)
             {
-                physicsShader.SetBuffer(k, "_PosCurr", _posCurrBuf);
-                physicsShader.SetBuffer(k, "_VelCurr", _velCurrBuf);
-                physicsShader.SetBuffer(k, "_Inertial", _inertialBuf);
-                physicsShader.SetBuffer(k, "_Candidate", _candidateBuf);
-                physicsShader.SetBuffer(k, "_PredDisp", _predDispBuf);
-                physicsShader.SetBuffer(k, "_GradU32", _gradBuf);
-                physicsShader.SetBuffer(k, "_RawGrad", _rawGradBuf);
-                physicsShader.SetBuffer(k, "_LastGrad", _lastGradBuf);
-                physicsShader.SetBuffer(k, "_LastUpdate", _lastUpdateBuf);
-                physicsShader.SetBuffer(k, "_UpdateOut", _updateOutBuf);
-                physicsShader.SetBuffer(k, "_LogScale", _logScaleBuf);
-                physicsShader.SetBuffer(k, "_Capsules", _capsulesBuf);
-                physicsShader.SetBuffer(k, "_PinTargets", _pinTargetsBuf);
+                Vector3 p = topo.Positions[i];
+                mn = Vector3.Min(mn, p); mx = Vector3.Max(mx, p);
             }
-            physicsShader.SetBuffer(_kElastic, "_Faces", _facesBuf);
-            physicsShader.SetBuffer(_kElastic, "_FaceDmInv", _dmBuf);
-            physicsShader.SetBuffer(_kElastic, "_FaceArea", _areaBuf);
-            physicsShader.SetBuffer(_kElastic, "_Hinges", _hingesBuf);
-            physicsShader.SetBuffer(_kElastic, "_HingeWeight", _hingeWBuf);
-
-            int[] nKernels = { _kReduce, _kEncode, _kRestrict, _kCoarse1, _kCoarse2, _kProlong, _kUpdate, _kNedoFinish };
-            foreach (int k in nKernels)
-            {
-                nedoShader.SetBuffer(k, "_WeightsPacked", _weightsBuf);
-                nedoShader.SetBuffer(k, "_GradIn", _gradBuf);
-                nedoShader.SetBuffer(k, "_RawGrad", _rawGradBuf);
-                nedoShader.SetBuffer(k, "_LastGrad", _lastGradBuf);
-                nedoShader.SetBuffer(k, "_LastUpdate", _lastUpdateBuf);
-                nedoShader.SetBuffer(k, "_LogScale", _logScaleBuf);
-                nedoShader.SetBuffer(k, "_UpdateOut", _updateOutBuf);
-                nedoShader.SetBuffer(k, "_ReduceStats", _reduceStatsBuf);
-                nedoShader.SetBuffer(k, "_H0Buf", _h0Buf);
-                nedoShader.SetBuffer(k, "_VBuf", _vBuf);
-                nedoShader.SetBuffer(k, "_DirBuf", _dirBuf);
-                nedoShader.SetBuffer(k, "_PoolAcc", _poolAccBuf);
-                nedoShader.SetBuffer(k, "_CoarseAcc", _coarseAccBuf);
-                nedoShader.SetBuffer(k, "_CoarseH", _coarseHBuf);
-                nedoShader.SetBuffer(k, "_CoarseOut", _coarseOutBuf);
-                nedoShader.SetBuffer(k, "_CsrRowPtr", _csrRowBuf);
-                nedoShader.SetBuffer(k, "_CsrNeighbors", _csrNbrBuf);
-                nedoShader.SetBuffer(k, "_ClusterId", _clusterIdBuf);
-                nedoShader.SetBuffer(k, "_ClusterInvSize", _clusterInvBuf);
-                nedoShader.SetBuffer(k, "_CoarseRowPtr", _coarseRowBuf);
-                nedoShader.SetBuffer(k, "_CoarseNeighbors", _coarseNbrBuf);
-            }
-        }
-
-        private static GraphicsBuffer MakeBuf<T>(T[] data, int stride) where T : struct
-        {
-            var b = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(data.Length, 1), stride);
-            if (data.Length > 0) b.SetData(data);
-            return b;
-        }
-
-        private static GraphicsBuffer MakeEmptyBuf(int count, int stride) =>
-            new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(count, 1), stride);
-
-        void OnDestroy()
-        {
-            GraphicsBuffer[] all = {
-                _weightsBuf, _posCurrBuf, _velCurrBuf, _inertialBuf, _candidateBuf, _predDispBuf,
-                _gradBuf, _rawGradBuf, _lastGradBuf, _lastUpdateBuf, _logScaleBuf, _updateOutBuf,
-                _reduceStatsBuf, _h0Buf, _vBuf, _dirBuf, _poolAccBuf, _coarseAccBuf, _coarseHBuf,
-                _coarseOutBuf, _facesBuf, _dmBuf, _areaBuf, _hingesBuf, _hingeWBuf, _csrRowBuf,
-                _csrNbrBuf, _clusterIdBuf, _clusterInvBuf, _coarseRowBuf, _coarseNbrBuf, _capsulesBuf, _pinTargetsBuf
-            };
-            foreach (var b in all) b?.Release();
+            Vector3 size = mx - mn;
+            Vector3 pad = Vector3.one * (Mathf.Max(size.x, Mathf.Max(size.y, size.z)) * boundsPadding);
+            mn -= pad; mx += pad;
+            var local = new Bounds(transform.InverseTransformPoint((mn + mx) * 0.5f), Vector3.zero);
+            for (int c = 0; c < 8; c++)
+                local.Encapsulate(transform.InverseTransformPoint(new Vector3((c & 1) == 0 ? mn.x : mx.x, (c & 2) == 0 ? mn.y : mx.y, (c & 4) == 0 ? mn.z : mx.z)));
+            _renderer.localBounds = local;
         }
     }
 }
